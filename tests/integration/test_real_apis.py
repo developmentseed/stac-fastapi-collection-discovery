@@ -122,6 +122,7 @@ def test_real_collections_with_bbox(integration_client):
     response = integration_client.get("/collections?bbox=-122.5,37.7,-122.3,37.8&limit=3")
 
     assert response.status_code == 200
+    assert "X-Failed-Upstream-Apis" not in response.headers
     data = response.json()
 
     assert "collections" in data
@@ -137,6 +138,7 @@ def test_real_collections_with_datetime(integration_client):
     )
 
     assert response.status_code == 200
+    assert "X-Failed-Upstream-Apis" not in response.headers
     data = response.json()
 
     assert "collections" in data
@@ -156,7 +158,7 @@ def test_real_health_check(integration_client):
 
     # Both APIs should be healthy
     for test_api in TEST_APIS:
-        assert data["upstream_apis"][test_api] is True
+        assert data["upstream_apis"][test_api]["healthy"] is True
 
 
 @pytest.mark.vcr
@@ -169,12 +171,14 @@ def test_real_collections_pagination(integration_client):
     data = response.json()
 
     # Should have next link if there are more results
+    assert "X-Failed-Upstream-Apis" not in response.headers
     next_link = next((link for link in data["links"] if link["rel"] == "next"), None)
 
     if next_link:
         # Follow the next link
         next_response = integration_client.get(next_link["href"])
         assert next_response.status_code == 200
+        assert "X-Failed-Upstream-Apis" not in next_response.headers
 
         next_data = next_response.json()
         assert "collections" in next_data
@@ -218,11 +222,12 @@ def test_real_landing_page(integration_client):
 def vcr_config():
     """Configure pytest-recording (VCR) for integration tests."""
     return {
+        # Run the app for every test; only record its external upstream calls.
+        "ignore_hosts": ["testserver"],
         "filter_headers": [
             ("authorization", "DUMMY"),
             ("x-api-key", "DUMMY"),
         ],
-        "record_mode": "once",
         "cassette_library_dir": "tests/fixtures/cassettes",
         "path_transformer": lambda path: path.replace("tests/integration/", ""),
         "match_on": ["method", "scheme", "host", "port", "path", "query"],

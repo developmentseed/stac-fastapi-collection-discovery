@@ -5,6 +5,7 @@ from typing import Annotated, Dict, List, Optional
 import attr
 from brotli_asgi import BrotliMiddleware
 from fastapi import APIRouter, FastAPI, Query, Request
+from pydantic import Field
 from stac_fastapi.api.app import StacApi
 from stac_fastapi.api.middleware import CORSMiddleware, ProxyHeaderMiddleware
 from stac_fastapi.api.models import HealthCheck, JSONResponse
@@ -28,6 +29,7 @@ from stac_fastapi.collection_discovery import __version__
 from stac_fastapi.collection_discovery.core import (
     COLLECTION_SEARCH_CONFORMANCE_CLASSES,
     CollectionSearchClient,
+    UpstreamError,
     health_check,
 )
 from stac_fastapi.collection_discovery.settings import Settings
@@ -142,6 +144,14 @@ collections_get_request_model = collection_search_extension.GET
 cs_extensions.append(collection_search_extension)
 
 
+class DiscoveryCollections(Collections):
+    """Collections with optional diagnostics for skipped upstream APIs."""
+
+    upstreamErrors: dict[str, UpstreamError] | None = Field(
+        default=None, description="Errors keyed by failed upstream API URL."
+    )
+
+
 class StacCollectionSearchApi(StacApi):
     """StacApi modified to just enable components required for collection-search"""
 
@@ -203,15 +213,19 @@ class StacCollectionSearchApi(StacApi):
 
     def register_get_collections(self) -> None:
         """Register get collections endpoint (GET /collections) with custom response
-        to inject X-Failed-Upstream-Apis header."""
+        to include diagnostics for upstream failures."""
 
         async def get_collections(request: Request, **kwargs) -> JSONResponse:
-            """Custom collections endpoint that injects failure header."""
+            """Return collections with diagnostics for any skipped upstreams."""
             result = await self.client.all_collections(request=request, **kwargs)
-            body = result.collections
+            body = dict(result.collections)
             headers = {}
-            if result.failed_apis:
+            if result.upstream_errors:
                 headers["X-Failed-Upstream-Apis"] = ",".join(result.failed_apis)
+                body["upstreamErrors"] = {
+                    api: error.model_dump()
+                    for api, error in result.upstream_errors.items()
+                }
 
             return JSONResponse(content=body, headers=headers)
 
@@ -219,14 +233,14 @@ class StacCollectionSearchApi(StacApi):
             name="Get Collections",
             path="/collections",
             response_model=(
-                Collections if self.settings.enable_response_models else None
+                DiscoveryCollections if self.settings.enable_response_models else None
             ),
             responses={
                 200: {
                     "content": {
                         MimeTypes.json.value: {},
                     },
-                    "model": Collections,
+                    "model": DiscoveryCollections,
                 },
             },
             response_class=self.response_class,

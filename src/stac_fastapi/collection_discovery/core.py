@@ -4,11 +4,11 @@ import json
 import logging
 from dataclasses import dataclass
 from typing import Annotated, Any
-from urllib.parse import unquote, urlencode, urljoin
+from urllib.parse import urlencode, urljoin
 
 import attr
 from fastapi import HTTPException, Query, Request
-from httpx import AsyncClient, HTTPStatusError
+from httpx import AsyncClient, HTTPStatusError, Response
 from pydantic import BaseModel
 from stac_fastapi.types.conformance import OAFConformanceClasses, STACConformanceClasses
 from stac_fastapi.types.core import AsyncBaseCoreClient
@@ -92,12 +92,49 @@ class HealthCheckResponse(BaseModel):
     upstream_apis: dict[str, UpstreamApiStatus]
 
 
+class UpstreamError(BaseModel):
+    """Public diagnostic for a failed upstream collection search."""
+
+    status: int | None
+    message: str
+
+
+def _upstream_error_message(response: Response) -> str:
+    """Extract a bounded message from recognized JSON error fields only."""
+    fallback = "Upstream API returned an HTTP error."
+    try:
+        payload = response.json()
+    except (ValueError, RecursionError):
+        return fallback
+    if not isinstance(payload, dict):
+        return fallback
+
+    error = payload.get("error")
+    for candidate in (
+        error.get("message") if isinstance(error, dict) else error,
+        payload.get("message"),
+        payload.get("detail"),
+    ):
+        if isinstance(candidate, str):
+            message = " ".join(
+                "".join(char if char.isprintable() else " " for char in candidate).split()
+            )
+            if message:
+                return message[:500]
+    return fallback
+
+
 @dataclass
 class CollectionSearchResult:
     """Internal result wrapper for collection search."""
 
     collections: Collections
-    failed_apis: list[str]
+    upstream_errors: dict[str, UpstreamError]
+
+    @property
+    def failed_apis(self) -> list[str]:
+        """Return the URLs of upstream APIs that failed."""
+        return list(self.upstream_errors)
 
 
 class CollectionSearchClient(AsyncBaseCoreClient):
@@ -140,8 +177,8 @@ class CollectionSearchClient(AsyncBaseCoreClient):
                 "limit": limit,
                 "fields": fields,
                 "sortby": sortby,
-                "filter_expr": filter_expr,
-                "filter_lang": filter_lang,
+                "filter": filter_expr,
+                "filter-lang": filter_lang if filter_expr is not None else None,
                 "q": q,
             }.items()
             if value is not None
@@ -255,12 +292,12 @@ class CollectionSearchClient(AsyncBaseCoreClient):
         params = self._build_search_params(
             bbox, datetime, limit, fields, sortby, filter_expr, filter_lang, q
         )
-        param_str = unquote(urlencode(params, True))
+        param_str = urlencode(params, doseq=True)
         search_state = self._get_search_state(token, apis, param_str)
 
         collections = []
         canonical_links = []
-        failed_apis: list[str] = []
+        upstream_errors: dict[str, UpstreamError] = {}
 
         new_state: dict[str, Any] = {
             "current": {},
@@ -304,11 +341,17 @@ class CollectionSearchClient(AsyncBaseCoreClient):
                             f"status_code={response.status_code}, "
                             f"response_body={response.text[:500]}"
                         )
+                        upstream_errors[api] = UpstreamError(
+                            status=response.status_code,
+                            message=_upstream_error_message(response),
+                        )
                     else:
                         logger.warning(
                             f"Upstream API request failed: {api=}, {url=}, error={result}"
                         )
-                    failed_apis.append(api)
+                        upstream_errors[api] = UpstreamError(
+                            status=None, message="Upstream API request failed."
+                        )
                     continue
 
                 assert isinstance(result, tuple)
@@ -350,7 +393,7 @@ class CollectionSearchClient(AsyncBaseCoreClient):
                 links=links,
                 numberReturned=len(collections),
             ),
-            failed_apis=failed_apis,
+            upstream_errors=upstream_errors,
         )
 
     async def landing_page(  # type: ignore[override]

@@ -1,6 +1,6 @@
 import pytest
 import respx
-from httpx import Response
+from httpx import ConnectTimeout, QueryParams, Response
 
 
 class TestApp:
@@ -84,10 +84,10 @@ class TestApp:
     async def test_collections_with_params(self, client, sample_collections_response):
         """Test collections endpoint with query parameters."""
         respx.get(
-            "https://api1.example.com/collections?bbox=-180.0,-90.0,180.0,90.0&limit=5&filter_lang=cql2-text"
+            "https://api1.example.com/collections?bbox=-180.0,-90.0,180.0,90.0&limit=5"
         ).mock(return_value=Response(200, json=sample_collections_response))
         respx.get(
-            "https://api2.example.com/collections?bbox=-180.0,-90.0,180.0,90.0&limit=5&filter_lang=cql2-text"
+            "https://api2.example.com/collections?bbox=-180.0,-90.0,180.0,90.0&limit=5"
         ).mock(return_value=Response(200, json=sample_collections_response))
 
         response = client.get("/collections?limit=5&bbox=-180,-90,180,90")
@@ -97,6 +97,47 @@ class TestApp:
 
         assert "collections" in data
         assert isinstance(data["collections"], list)
+
+    @pytest.mark.parametrize(
+        ("params", "expected"),
+        [
+            ({"q": "biomass"}, {"q": "biomass"}),
+            (
+                {"filter": "title = 'Biomass & Carbon'"},
+                {"filter": "title = 'Biomass & Carbon'", "filter-lang": "cql2-text"},
+            ),
+            (
+                {
+                    "filter": '{"op":"=","args":[{"property":"title"},"Biomass"]}',
+                    "filter-lang": "cql2-json",
+                },
+                {
+                    "filter": '{"op":"=","args":[{"property":"title"},"Biomass"]}',
+                    "filter-lang": "cql2-json",
+                },
+            ),
+        ],
+    )
+    @respx.mock
+    def test_collections_forwards_filter_params_only_with_filter(
+        self, client, sample_collections_response, params, expected
+    ):
+        """Send standard filter parameters only for filtered searches."""
+        upstream = respx.get("https://api1.example.com/collections").mock(
+            return_value=Response(200, json=sample_collections_response)
+        )
+
+        response = client.get(
+            "/collections", params={"apis": "https://api1.example.com", **params}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["numberReturned"] == len(
+            sample_collections_response["collections"]
+        )
+        assert upstream.calls.last.request.url.params == QueryParams(
+            {"limit": "10", **expected}
+        )
 
     @pytest.mark.asyncio
     @respx.mock
@@ -364,9 +405,18 @@ class TestApp:
     async def test_collections_endpoint_with_failed_upstream(
         self, client, sample_collections_response
     ):
-        """Test that failed upstream API is reported via header."""
+        """Report the upstream status and message alongside partial results."""
         respx.get("https://api1.example.com/collections").mock(
-            return_value=Response(500, json={"error": "boom"})
+            return_value=Response(
+                400,
+                json={
+                    "error": {
+                        "code": 400,
+                        "message": "Parameter filter_lang is not supported.",
+                        "errors": [{"location": "filter_lang"}],
+                    }
+                },
+            )
         )
         respx.get("https://api2.example.com/collections").mock(
             return_value=Response(200, json=sample_collections_response)
@@ -378,8 +428,42 @@ class TestApp:
         data = response.json()
         assert "collections" in data
         assert len(data["collections"]) == 2
-        assert "X-Failed-Upstream-Apis" in response.headers
-        assert "https://api1.example.com" in response.headers["X-Failed-Upstream-Apis"]
+        assert response.headers["X-Failed-Upstream-Apis"] == "https://api1.example.com"
+        assert data["upstreamErrors"] == {
+            "https://api1.example.com": {
+                "status": 400,
+                "message": "Parameter filter_lang is not supported.",
+            }
+        }
+
+    @respx.mock
+    def test_collections_endpoint_when_all_upstreams_fail(self, client):
+        """Use safe fallback messages for HTML errors and transport failures."""
+        respx.get("https://api1.example.com/collections").mock(
+            return_value=Response(502, html="<html>Upstream error page</html>")
+        )
+        respx.get("https://api2.example.com/collections").mock(
+            side_effect=ConnectTimeout("internal network error")
+        )
+
+        response = client.get("/collections")
+
+        assert response.status_code == 200
+        assert response.headers["X-Failed-Upstream-Apis"] == (
+            "https://api1.example.com,https://api2.example.com"
+        )
+        data = response.json()
+        assert data["collections"] == []
+        assert data["upstreamErrors"] == {
+            "https://api1.example.com": {
+                "status": 502,
+                "message": "Upstream API returned an HTTP error.",
+            },
+            "https://api2.example.com": {
+                "status": None,
+                "message": "Upstream API request failed.",
+            },
+        }
 
     @pytest.mark.asyncio
     @respx.mock
@@ -419,3 +503,4 @@ class TestApp:
         assert "X-Failed-Upstream-Apis" not in response.headers
         data = response.json()
         assert len(data["collections"]) == 4
+        assert "upstreamErrors" not in data
